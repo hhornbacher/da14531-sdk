@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lazy_static::lazy_static;
 
@@ -94,7 +94,6 @@ lazy_static! {
         "/sdk/platform/arch/boot/system_DA14531.c",
         "/sdk/platform/arch/main/arch_main.c",
         "/sdk/platform/arch/main/arch_rom.c",
-        "/sdk/platform/arch/main/arch_rom.c",
         "/sdk/platform/arch/main/arch_sleep.c",
         "/sdk/platform/arch/main/arch_system.c",
         "/sdk/platform/arch/main/hardfault_handler.c",
@@ -116,6 +115,8 @@ lazy_static! {
         "/sdk/platform/driver/trng/trng.c",
         "/sdk/platform/driver/uart/uart_utils.c",
         "/sdk/platform/driver/uart/uart.c",
+        "/sdk/platform/driver/spi/spi_531.c",
+        "/sdk/platform/driver/spi_flash/spi_flash.c",
         "/sdk/platform/utilities/otp_cs/otp_cs.c",
         "/sdk/platform/utilities/otp_hdr/otp_hdr.c"
     ];
@@ -233,42 +234,9 @@ fn generate_user_profiles_config() {
     std::fs::write(out_path.join("user_profiles_config.h"), header).unwrap();
 }
 
-fn generate_user_callback_config() {
-    let app_process_catch_rest_cb = if cfg!(feature = "custom_rest_evt_cb") {
-        "
-extern void __catch_rest_hndl(ke_msg_id_t const msgid,
-                              void const *param,
-                              ke_task_id_t const dest_id,
-                              ke_task_id_t const src_id);
-#define app_process_catch_rest_cb       __catch_rest_hndl"
-    } else {
-        "static const catch_rest_event_func_t NULL;"
-    };
-
-    let header = format!(
-        "
-#pragma once
-
-#include <stdio.h>
-#include \"app_callback.h\"
-#include \"app_default_handlers.h\"
-#include \"app_entry_point.h\"
-#include \"app_prf_types.h\"
-
-extern const struct app_callbacks user_app_callbacks;
-extern const struct default_app_operations user_default_app_operations;
-extern const struct arch_main_loop_callbacks user_app_main_loop_callbacks;
-
-{app_process_catch_rest_cb}"
-    );
-
-    let out_path = PathBuf::from(env::var("OUT_DIR").unwrap());
-    std::fs::write(out_path.join("user_callback_config.h"), header).unwrap();
-}
-
 fn generate_user_config() {
     #[cfg(all(feature = "address_mode_public", feature = "address_mode_static"))]
-    compile_error!("Only one address mode featzre flag can be set!");
+    compile_error!("Only one address mode feature flag can be set!");
 
     let address_mode = if cfg!(feature = "address_mode_public") {
         "APP_CFG_ADDR_PUB"
@@ -323,7 +291,12 @@ fn setup_build() -> (
     Vec<String>,
     Vec<(String, Option<String>)>,
 ) {
-    let sdk_path = env::var("SDK_PATH").unwrap_or("../sdk".into());
+    let sdk_path = env::var("SDK_PATH")
+        .map(|path| Path::new(&path).to_path_buf())
+        .unwrap_or(PathBuf::new().join("..").join("sdk"))
+        .to_str()
+        .unwrap()
+        .to_string();
 
     #[allow(unused_mut)]
     let mut include_dirs = INCLUDE_PATHS.clone();
@@ -331,10 +304,13 @@ fn setup_build() -> (
     #[allow(unused_mut)]
     let mut sdk_c_sources: Vec<_> = SDK_C_SOURCES.clone();
 
-    let mut defines = vec![("__DA14531__", None)];
+    let mut defines: Vec<(&str, Option<&str>)> = vec![("__DA14531__", None)];
 
     #[allow(unused_mut)]
     let mut include_files: Vec<&str> = Vec::new();
+
+    // Enable TRNG
+    defines.push(("CFG_USE_CHACHA20_RAND", None));
 
     #[cfg(feature = "address_mode_public")]
     {
@@ -359,30 +335,34 @@ fn setup_build() -> (
     #[cfg(feature = "profile_gatt_client")]
     {
         defines.push(("CFG_PRF_GATTC", None));
-        include_dirs.push("/sdk/ble_stack/profiles/gatt/gatt_client/api");
-        sdk_c_sources.push("/sdk/app_modules/src/app_gattc/app_gattc.c");
+        include_dirs.push(&translate_path(
+            "/sdk/ble_stack/profiles/gatt/gatt_client/api",
+        ));
+        sdk_c_sources.push(&translate_path(
+            "/sdk/app_modules/src/app_gattc/app_gattc.c",
+        ));
     }
 
     #[cfg(feature = "profile_prox_reporter")]
     {
         defines.push(("CFG_PRF_PXPR", None));
-        include_dirs.push("/sdk/ble_stack/profiles/prox/proxr/api");
-        include_files.push("/sdk/app_modules/api/app_proxr.h");
+        include_dirs.push(&translate_path("/sdk/ble_stack/profiles/prox/proxr/api"));
+        include_files.push(&translate_path("/sdk/app_modules/api/app_proxr.h"));
     }
 
     #[cfg(feature = "profile_batt_server")]
     {
         defines.push(("CFG_PRF_PXPR", None));
-        include_dirs.push("/sdk/ble_stack/profiles/prox/proxr/api");
-        include_files.push("/sdk/app_modules/api/app_proxr.h");
+        include_dirs.push(&translate_path("/sdk/ble_stack/profiles/prox/proxr/api"));
+        include_files.push(&translate_path("/sdk/app_modules/api/app_proxr.h"));
     }
 
     #[cfg(feature = "profile_findme_target")]
     {
         defines.push(("CFG_PRF_FMPT", None));
-        include_dirs.push("/sdk/ble_stack/profiles/find/findt/api");
-        include_dirs.push("/sdk/ble_stack/profiles/find");
-        include_files.push("/sdk/app_modules/api/app_findme.h");
+        include_dirs.push(&translate_path("/sdk/ble_stack/profiles/find/findt/api"));
+        include_dirs.push(&translate_path("/sdk/ble_stack/profiles/find"));
+        include_files.push(&translate_path("/sdk/app_modules/api/app_findme.h"));
     }
 
     let mut include_dirs: Vec<_> = include_dirs
@@ -390,10 +370,15 @@ fn setup_build() -> (
         .map(|path| format!("{}{}", sdk_path, path))
         .collect();
 
-    include_dirs.push(format!(
-        "{}/include",
-        env::current_dir().unwrap().to_str().unwrap()
-    ));
+    include_dirs.push(
+        env::current_dir()
+            .unwrap()
+            .to_path_buf()
+            .join("include")
+            .to_str()
+            .unwrap()
+            .to_string(),
+    );
     include_dirs.push(env::var("OUT_DIR").unwrap());
 
     let mut include_files: Vec<_> = include_files
@@ -406,7 +391,18 @@ fn setup_build() -> (
 
     let sdk_c_sources: Vec<_> = sdk_c_sources
         .iter()
-        .map(|path| format!("{}{}", sdk_path, path))
+        .filter_map(|path| {
+            if cfg!(feature = "no_main") && path.ends_with("arch_main.c") {
+                return None;
+            }
+            if cfg!(not(feature = "driver_spi")) && path.ends_with("spi_531.c") {
+                return None;
+            }
+            if cfg!(not(feature = "driver_spi_flash")) && path.ends_with("spi_flash.c") {
+                return None;
+            }
+            Some(format!("{}{}", sdk_path, path))
+        })
         .collect();
 
     let sdk_asm_sources: Vec<_> = SDK_ASM_SOURCES
@@ -441,9 +437,11 @@ fn generate_bindings(
         .size_t_is_usize(true)
         .clang_arg("-D__SOFTFP__")
         .clang_arg("-DUSER_DEVICE_NAME_LEN=0")
-        .clang_arg("-I/Applications/ARM/arm-none-eabi/include")
-        .clang_arg("-I/usr/lib/gcc/arm-none-eabi/10.3.1/include")
-        .clang_arg("-I/usr/include/newlib")
+        .clang_arg(&translate_path("-I/Applications/ARM/arm-none-eabi/include"))
+        .clang_arg(&translate_path(
+            "-I/usr/lib/gcc/arm-none-eabi/12.2.1/include",
+        ))
+        .clang_arg(&translate_path("-I/usr/include/newlib"))
         .clang_arg("-Wno-expansion-to-defined");
 
     for (key, value) in defines {
@@ -455,11 +453,11 @@ fn generate_bindings(
     }
 
     for inc_dir in include_dirs {
-        builder = builder.clang_arg(format!("-I{}", inc_dir));
+        builder = builder.clang_arg(format!("-I{}", translate_path(inc_dir)));
     }
 
     for inc_file in include_files {
-        builder = builder.clang_args(vec!["-include", inc_file]);
+        builder = builder.clang_args(vec!["-include", &translate_path(inc_file)]);
     }
 
     for re in rustify_enums {
@@ -489,14 +487,18 @@ fn compile_sdk(
         .flag("-march=armv6-m")
         .flag("-Wno-expansion-to-defined")
         .flag("-Wno-unused-parameter")
+        .flag("-fstack-usage")
+        .flag("-ffunction-sections")
+        .flag("-fdata-sections")
+        .opt_level_str("z")
         .define("USER_DEVICE_NAME_LEN", Some("0"));
 
     for inc_dir in include_dirs {
-        cc_builder = cc_builder.include(inc_dir);
+        cc_builder = cc_builder.include(translate_path(inc_dir));
     }
 
     for inc_file in include_files {
-        cc_builder = cc_builder.flag(&format!("-include{}", inc_file));
+        cc_builder = cc_builder.flag(&format!("-include{}", translate_path(inc_file)));
     }
 
     for (key, value) in defines {
@@ -504,7 +506,7 @@ fn compile_sdk(
     }
 
     for file in sdk_c_sources {
-        cc_builder = cc_builder.file(file);
+        cc_builder = cc_builder.file(translate_path(file));
     }
 
     cc_builder.compile("sdk");
@@ -519,7 +521,6 @@ fn main() {
     let (include_dirs, include_files, sdk_c_sources, sdk_asm_sources, defines) = setup_build();
 
     generate_user_config();
-    generate_user_callback_config();
     generate_user_modules_config();
     generate_user_profiles_config();
 
@@ -546,7 +547,32 @@ fn main() {
     println!("cargo:rerun-if-changed=bindings.h");
     println!("cargo:rerun-if-changed=build.rs");
 
-    println!("cargo:rerun-if-changed=include/da1458x_config_basic.h");
-    println!("cargo:rerun-if-changed=include/da1458x_config_advanced.h",);
-    println!("cargo:rerun-if-changed=include/user_periph_setup.h",);
+    println!(
+        "cargo:rerun-if-changed={}",
+        &translate_path("include/da1458x_config_basic.h")
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        &translate_path("include/da1458x_config_advanced.h")
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        &translate_path("include/user_callback_config.h")
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        &translate_path("include/user_custs_config.h")
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        &translate_path("include/user_periph_setup.h")
+    );
+}
+
+fn translate_path(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace("/", "\\")
+    } else {
+        path.to_string()
+    }
 }
